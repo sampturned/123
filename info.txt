@@ -1,0 +1,981 @@
+NERESTPC - FULL ANALYSIS AND BYPASS COMPILATION
+================================================================================
+Generated: April 2026
+Source Directory: D:\AI2
+Target: nerestpc.exe (game cheat/injector for Standoff 2 on BlueStacks)
+================================================================================
+
+TABLE OF CONTENTS
+=================
+1.  PROJECT OVERVIEW
+2.  BINARY ANALYSIS
+3.  C2 INFRASTRUCTURE & PROTOCOL
+4.  SCRIPT INVENTORY (ALL 24+ SCRIPTS)
+5.  PE PATCHING APPROACH (STATIC ANALYSIS)
+6.  RUNTIME PATCHING APPROACH
+7.  FAKE C2 SERVER IMPLEMENTATIONS
+8.  TLS VERIFICATION BYPASS
+9.  INTEGRITY CHECK ANALYSIS
+10. RUNTIME TEST RESULTS (PATCHER_OUTPUT.LOG)
+11. FAILURE ANALYSIS
+12. REMAINING UNKNOWNS & INVESTIGATION LEADS
+13. APPENDIX: KEY CODE SNIPPETS
+
+================================================================================
+SECTION 1: PROJECT OVERVIEW
+================================================================================
+
+Target Binary:  D:\AI2\nerestpc.exe
+Size:           31,071,744 bytes (~29.6 MB)
+Type:           Packed PE64 (PE32+) executable
+Description:    Game cheat/injector for Standoff 2 running on BlueStacks
+                (Android emulator). Uses a C2 license validation system
+                that communicates via WebSocket Secure (WSS) with multiple
+                backend servers.
+
+Unpacked Dump:  D:\AI — копия\unpacked_dump.exe
+Size:           52,772,864 bytes (~50.3 MB)
+Type:           Memory-layout PE dump (not standard PE file alignment)
+
+Goal:           Bypass license validation to use the binary without valid
+                license keys, understand the C2 protocol, and either create
+                a patched binary or runtime bypass.
+
+Secondary Goal: Extract all strings, domain names, JSON message formats,
+                TLS patterns, and integrity check mechanisms.
+
+================================================================================
+SECTION 2: BINARY ANALYSIS
+================================================================================
+
+2.1 PE Structure (Unpacked Dump - memory layout)
+
+PE Signature at offset 0x3C pointing to PE header
+Architecture: PE64 (PE32+, magic 0x20b)
+Number of sections: 9
+
+Section Headers (original, before any patching):
+
+  [.text    ] VA=0x1000      VSize=0x183e00   RawOff=0x0        RawSize=0x0
+  [.rdata   ] VA=0x185000    VSize=0x87c00    RawOff=0x0        RawSize=0x0
+  [.data    ] VA=0x20d000    VSize=0x12900    RawOff=0x0        RawSize=0x0
+  [.pdata   ] VA=0x220000    VSize=0xce00     RawOff=0x0        RawSize=0x0
+  [.tls     ] VA=0x22d000    VSize=0x2d       RawOff=0x0        RawSize=0x0
+  [.NERES0  ] VA=0x22e000    VSize=0x128204d  RawOff=0x0        RawSize=0x0
+  [.NERES1  ] VA=0x14b1000   VSize=0x248      RawOff=0x400      RawSize=0x400
+  [.NERES2  ] VA=0x14b2000   VSize=0x1d94998  RawOff=0x800      RawSize=0x1d94a00
+  [.rsrc    ] VA=0x3247000   VSize=0xcb73     RawOff=0x1d95200  RawSize=0xcc00
+
+Key Observations:
+- .text, .rdata, .data, .pdata, .tls have RawOff=0 and RawSize=0 (typical
+  for packed executables - unpacker fills these at runtime)
+- .NERES0 is 19.5 MB virtual size with no raw data (unpacker decrypts/decodes
+  this section at runtime into NERES2)
+- .NERES2 is ~31 MB - the actual payload (unpacked code + data)
+- .NERES1 is a small 584-byte section - likely a header/table for NERES0/2
+- The dump is in "memory layout" format - raw data is laid out at VA offsets
+  rather than standard PE file alignment
+
+2.2 Original Packed Binary (nerestpc.exe, 29.6 MB)
+
+The original binary is a packed/stub executable that:
+1. Loads and decrypts the .NERES0 section contents at runtime
+2. Unpacks to ~50 MB in memory
+3. Resolves imports and relocations
+4. Starts the actual payload from NERES2
+5. The unpacker uses mbedtls for TLS/crypto operations
+
+2.3 ImageBase
+
+From final_patch.py analysis:
+  PE64 with ImageBase = 0x140000000 (standard 64-bit base)
+  SectionAlignment = 0x1000 (standard 4KB pages)
+  FileAlignment = 0x200 (standard 512-byte sectors)
+
+================================================================================
+SECTION 3: C2 INFRASTRUCTURE & PROTOCOL
+================================================================================
+
+3.1 Discovered C2 Domains (10 total)
+
+From multiple script files and binary string analysis:
+
+  Domain                    Port    Protocol    Purpose
+  ------------------------  ------  ----------  -------------------------
+  pc.nerest.cc              ?       WSS         Primary C2 server
+  ru-bypass.pc.nerest.cc    ?       WSS         Russian region bypass
+  loader.nerestpc.com       ?       WSS/WS      Loader/updater server
+  ru.loader.nerestpc.com    ?       WSS/WS      Russian region loader
+  nere.st                   ?       WSS/WS      Short domain alias
+  nerest.cc                 ?       WSS/WS      Main domain
+  nerestpc.com              ?       WSS/WS      Product domain
+  api.nerest.cc             ?       WSS/WS      API server
+  auth.nerest.cc            ?       WSS/WS      Authentication server
+  license.nerest.cc         ?       WSS/WS      License validation server
+
+3.2 C2 Protocol Structure
+
+Transport: WebSocket (primary) over TLS (WSS)
+Protocol: JSON-based message exchange
+Encryption: TLS 1.2+ (mbedtls library)
+
+JSON Field Names observed across all scripts:
+  cmd, type, action, method, command  - Message routing fields
+  key, license, licence, token, hwid  - License/key fields
+  ##build, build, ##current, version   - Version/build fields
+
+Command Types:
+  login       - User authentication
+  auth        - Authorization/authentication
+  init        - Initialization/handshake start
+  connect     - Connection establishment
+  handshake   - Protocol handshake
+  check       - License validity check
+  verify      - License verification
+  activate    - License activation
+  ping        - Heartbeat/keepalive
+  heartbeat   - Server health check
+
+3.3 Expected Client Messages (from analysis of compiled response templates)
+
+Based on the response templates in all 5+ server scripts, the client likely
+sends messages with these field combinations:
+
+  { "cmd": "login", "key": "...", "hwid": "..." }
+  { "type": "auth", "token": "...", "license": "..." }
+  { "action": "check", "license": "...", "hwid": "..." }
+  { "cmd": "init", "version": "...", "hwid": "..." }
+  { "cmd": "connect", "version": "...", ... }
+  { "type": "handshake", "version": "...", ... }
+  { "cmd": "verify", "key": "...", "hwid": "..." }
+  { "cmd": "activate", "key": "...", "hwid": "..." }
+  { "cmd": "ping" }
+  { "##build": "latest", "build": "...", "version": "..." }
+
+3.4 Cloudflare Proximity Detection
+
+Domain nerest.cc uses Cloudflare (evidenced by presence of Cloudflare
+"proximity" detection mechanism). This means standard DNS-based blocking
+alone may not work if the binary connects via Cloudflare's IP range.
+
+3.5 WebSocket Magic GUID
+
+Standard:  258EAFA5-E914-47DA-95CA-5AB5DC11B85C (RFC 6455)
+Typos found in scripts:
+  - fake_c2_server.py uses:      5AB1E63D67 (WRONG)
+  - fake_server_tls.py uses:     5AB1E63D67 (WRONG)
+  - improved_patcher.py uses:    5AB1E63D67 (WRONG)
+  - comprehensive_fix.py uses:   5AB5DC11B85C (CORRECT)
+  - fake_ws_server.py uses:      5AB5DC11B85C (CORRECT)
+  - diag_launcher.py uses:       5AB5DC11B85C (CORRECT)
+  - runtime_patcher.py uses:     (inherits from parent)
+
+IMPORTANT: If the client verifies the WebSocket Accept hash, servers using
+the wrong GUID will fail the handshake. The correct GUID is the RFC standard:
+  258EAFA5-E914-47DA-95CA-5AB5DC11B85C
+
+================================================================================
+SECTION 4: SCRIPT INVENTORY
+================================================================================
+
+Location: D:\AI2\
+
+4.1 CORE SCRIPTS (Runtime Patching Infrastructure)
+
+1. runtime_patcher.py (423 lines)
+   - Integrated runtime solution
+   - Kills stale processes, adds hosts entries
+   - Starts fake WSS on :443 + WS on :8443
+   - Launches nerestpc.exe suspended, patches TLS
+   - Monitors 60s for WebSocket traffic
+   - Uses asyncio for server
+
+2. comprehensive_fix.py (370 lines)
+   - "Comprehensive Fix v2.0"
+   - Uses original unmodified binary
+   - 7-step process: cleanup, hosts, fake C2, launch suspended,
+     resume, TLS patch, monitor 120s
+   - Dual-stack (IPv4+IPv6) hosts entries
+   - CORRECT WS GUID (258EAFA5-E914-47DA-95CA-5AB5DC11B85C)
+   - Has ctypes argtypes fixes for 64-bit
+
+3. slauncher.py (367 lines)
+   - Minimal/simple launcher
+   - 6-step process
+   - Similar to comprehensive_fix.py but simpler
+   - Uses threading-based (not asyncio) C2 server
+
+4. improved_patcher.py (truncated at 113 lines in notes)
+   - "Improved License Bypass"
+   - Lists 10 C2 domains (most complete list)
+   - Uses WRONG GUID (5AB1E63D67)
+
+5. _write_bypass.py
+   - Base64-encoded bypass generator
+   - Embeds the entire bypass script as a base64 blob
+   - Self-contained bypass solution
+
+6. launcher_combined.py (truncated - 203 lines read)
+   - Combined launcher with both TLS patch and fake server
+   - Similar methodology
+
+7. run_and_patch.py (truncated)
+   - "Run and Patch" approach
+   - Launches binary then applies patches
+
+8. run_patched.py (truncated - 217 lines)
+   - Full memory patcher with TLS and domain patches
+
+4.2 FAKE SERVER SCRIPTS
+
+9. fake_c2_server.py (201 lines)
+   - Standalone fake C2 server (WSS on port 443)
+   - Uses ctypes traditional socket + SSL wrap
+   - WRONG GUID (5AB1E63D67)
+   - Detects message types: login, auth, activate, check, verify,
+     init, connect, handshake, ping
+   - Returns license_valid success responses
+
+10. fake_server_tls.py (194 lines)
+    - TLS-enabled WS server (WSS on :443 + WS on :8443)
+    - Uses asyncio
+    - WRONG GUID (5AB1E63D67)
+    - Most comprehensive response templates (13 types)
+    - Detects TLS vs plain connections
+
+11. fake_ws_server.py (142 lines)
+    - Plain WS server (WS on :8443 and :80)
+    - CORRECT GUID (5AB5DC11B85C)
+    - Simple response templates (6 types)
+    - No TLS support
+
+12. diag_launcher.py (177 lines)
+    - Diagnostic launcher with server + monitoring
+    - CORRECT GUID (5AB5DC11B85C)
+    - Uses asyncio with dual-stack sockets
+    - Includes connection monitoring via netstat
+
+4.3 PE PATCHING SCRIPTS
+
+13. final_patch.py (222 lines)
+    - Comprehensive PE patching script
+    - Reads unpacked dump, fixes PE section headers
+    - Patches all C2 URLs (wss:// -> ws://0:8443/)
+    - Patches all domain references -> localhost
+    - Patches mbedtls TLS verification in binary
+    - Saves as patched_nerestpc.exe
+
+14. patch_ws.py (81 lines)
+    - URL scheme patcher
+    - Changes wss:// to ws:// in the binary
+
+15. fix_integrity_check.py (191 lines)
+    - Integrity check bypass via CRC32 patching
+    - Identifies all embedded CRC32 values in NERES2
+    - Provides methods to update CRC after modifications
+
+4.4 UTILITY SCRIPTS
+
+16. check_urls.py (47 lines)
+    - Verifies URL patches were applied correctly
+    - Checks for remaining wss:// and domain references
+
+17. find_certs.py (90 lines)
+    - Searches for PEM-encoded certificates in the binary
+    - Found embedded certificate data
+
+18. fix_argtypes.py (29 lines)
+    - Fixes ctypes argument types for 64-bit compatibility
+    - Critical for psapi.GetModuleInformation etc.
+
+19. generate_bypass.py (69 lines, truncated)
+    - Bypass generator script
+
+20. rt_part1.py (53 lines)
+    - Runtime patcher part 1
+    - Partial script for patching
+
+21. extract_license.py
+    - License extraction utility
+
+22. write_bypass.py
+    - Bypass writer
+
+23. test_ws_guid.py
+    - Tests WebSocket GUID validity
+
+4.5 LOG FILES (all empty except patcher_output.log)
+
+24. patcher_output.log (59 lines) - THE KEY TEST RESULT
+25. c2_captured.log (0 bytes) - No captured traffic
+26. c2_traffic.log (0 bytes) - No captured traffic
+27. ws_traffic.log (0 bytes) - No captured traffic
+28. license_strings.txt (0 bytes)
+29. end2end.log (0 bytes)
+30. nerestpc_output.log (0 bytes)
+31. tls_server_output.log (0 bytes)
+
+4.6 CERTIFICATE FILES
+
+32. fake_cert.pem - Self-signed certificate for fake WSS server
+33. fake_key.pem - Private key for above
+
+================================================================================
+SECTION 5: PE PATCHING APPROACH (STATIC ANALYSIS)
+================================================================================
+
+5.1 Methodology
+
+The PE patching approach (final_patch.py) works on the UNPACKED DUMP:
+
+1. Read unpacked_dump.exe (50.3 MB)
+2. Parse PE headers to find section table
+3. Fix section headers: Set RawOffset = VA, RawSize = VSize for all 9 sections
+4. Update SizeOfImage to match maximum VA + VSize
+5. Patch URLs: wss://pc.nerest.cc/path -> ws://0:8443/path
+   (shorter replacement to fit null-terminated string bounds)
+6. Patch domain references: All domains -> localhost + null padding
+7. Patch mbedtls: BA 02 00 00 00 -> BA 00 00 00 00 (VERIFY_REQUIRED=2 -> VERIFY_NONE=0)
+8. Write to patched_nerestpc.exe
+
+5.2 URL Patching Scheme
+
+Original: wss://pc.nerest.cc/some/path
+Patched:  ws://0:8443/some/path
+
+The URL scheme changes:
+- "wss://DOMAIN:PORT/path" -> "ws://0:8443/path"
+- Saves 7+ characters to fit within null-terminated string bounds
+- Uses "0" instead of "localhost" for even shorter replacement
+
+Domain replacement:
+- Each C2 domain string is replaced byte-for-byte with "localhost"
+- Remaining bytes filled with null padding (\x00)
+- Example: "nerest.cc" (9 chars) -> "localhost" (9 chars)
+- Example: "nerestpc.com" (12 chars) -> "localhost\x00\x00\x00" (12 chars)
+
+5.3 CRASH ANALYSIS
+
+RESULT: Patched binary crashes with ACCESS_VIOLATION (0xC0000005)
+
+Root Cause Analysis:
+
+The unpacked dump is in MEMORY LAYOUT format, not standard PE file format.
+When section RawOffsets are set to their VA values, the PE loader tries to
+read raw data from file at those offsets. The calculation shows:
+
+Section        VA          RawOff (patched)   End Offset       Issue?
+------------  -----------  -----------------  ---------------  -------
+.text          0x1000       0x1000             0x184e00        OK
+.rdata         0x185000     0x185000           0x20cc00        OK
+.data          0x20d000     0x20d000           0x21f900        OK
+.pdata         0x220000     0x220000           0x22ce00        OK
+.tls           0x22d000     0x22d000           0x22d02d        OK
+.NERES0        0x22e000     0x22e000           0x14b204d       OK (within file)
+.NERES1        0x14b1000    0x14b1000          0x14b1248       OK
+.NERES2        0x14b2000    0x14b2000          0x3246998       OK (52,712,856)
+.rsrc          0x3247000    0x3247000          0x3253B73       OVERFLOW!
+
+.rsrc section: VA=0x3247000 = 52,754,944 bytes
+VSize=0xcb73 = 52,083 bytes
+End = 52,807,027 bytes
+File size = 52,772,864 bytes
+OVERFLOW = 34,163 bytes past end of file!
+
+The .rsrc section requires reading past the end of the file by ~34KB,
+which causes the ACCESS_VIOLATION when the PE loader tries to map it.
+
+5.4 Alternative Causes
+
+1. Memory-layout format: The file has no padding between sections
+   (standard PE requires FileAlignment=0x200 alignment). Sections
+   may overlap or be at unaligned offsets.
+
+2. Section alignment: The .rsrc VA (0x3247000) doesn't correspond to
+   actual raw data at that offset. In the memory dump format, sections
+   may be placed sequentially without alignment gaps.
+
+3. Relocations missing: A memory dump doesn't preserve the original
+   relocation table, making it impossible for the PE loader to rebase.
+
+================================================================================
+SECTION 6: RUNTIME PATCHING APPROACH
+================================================================================
+
+6.1 Methodology (all scripts follow same pattern)
+
+All runtime patching scripts implement a 6-8 step process:
+
+Step 1: Cleanup
+  - Kill any existing nerestpc.exe processes
+  - Wait 1-2 seconds
+
+Step 2: Hosts File Redirect
+  - Add entries to C:\Windows\System32\drivers\etc\hosts
+  - All C2 domains -> 127.0.0.1 (and ::1 for IPv6)
+  - Domain list varies by script (7-10 domains)
+  - Wrapped in marker comments for clean removal
+
+Step 3: Start Fake C2 Server
+  - WSS server on port 443 (using self-signed cert)
+  - WS server on port 8443 (plain WebSocket)
+  - Both listen on IPv4+IPv6 dual stack
+  - Responds with license_valid, premium user responses
+
+Step 4: Launch Binary (Suspended)
+  - CreateProcessW with CREATE_SUSPENDED (0x00000004)
+  - Wait 3-5 seconds for unpacker to run
+
+Step 5: Patch TLS Verification (After Resume)
+  - ResumeThread to let unpacking complete
+  - OpenProcess with PROCESS_ALL_ACCESS (0x1FFFFF)
+  - EnumProcessModules to find nerestpc.exe module
+  - ReadProcessMemory in 1MB chunks
+  - Search for pattern: BA 02 00 00 00 (mov edx, 2 = MBEDTLS_SSL_VERIFY_REQUIRED)
+  - Replace with: BA 00 00 00 00 (mov edx, 0 = MBEDTLS_SSL_VERIFY_NONE)
+  - WriteProcessMemory to apply patch
+
+Step 6: Monitor for Connection
+  - Check process status every 2 seconds
+  - Watch for server.connected flag
+  - Also monitors netstat for ESTABLISHED connections
+  - Duration: 60-120 seconds typical
+
+Step 7: Capture Results
+  - Log connected status
+  - Log number of messages received
+  - Display last 10 messages
+
+Step 8: Cleanup
+  - Kill nerestpc.exe
+  - Remove hosts entries
+  - Close handles
+  - Stop server
+
+6.2 TLS Memory Patching Details
+
+Pattern searched: bytes [0xBA, 0x02, 0x00, 0x00, 0x00]
+  This is the x64 instruction: mov edx, 2
+  In mbedtls, this sets the ssl_verify_mode to MBEDTLS_SSL_VERIFY_REQUIRED
+
+Replacement: bytes [0xBA, 0x00, 0x00, 0x00, 0x00]
+  This changes to: mov edx, 0
+  Sets ssl_verify_mode to MBEDTLS_SSL_VERIFY_NONE (no certificate verification)
+
+Search scope:
+  - Reads process memory in 1MB chunks
+  - Only searches nerestpc.exe module (not system DLLs)
+  - Module base is typically 0x140000000
+  - Module size is ~51.5MB (0x3254000)
+
+6.3 Key Windows API calls used:
+
+  kernel32.CreateProcessW       - Create process (suspended)
+  kernel32.ResumeThread         - Resume to start unpacking
+  kernel32.OpenProcess          - Open with PROCESS_ALL_ACCESS
+  kernel32.ReadProcessMemory    - Read binary in 1MB chunks
+  kernel32.WriteProcessMemory   - Apply TLS patches
+  kernel32.CloseHandle          - Cleanup handles
+  psapi.EnumProcessModules      - List loaded modules
+  psapi.GetModuleInformation    - Get module base + size
+  psapi.GetModuleBaseNameW      - Get module name for filtering
+
+================================================================================
+SECTION 7: FAKE C2 SERVER IMPLEMENTATIONS
+================================================================================
+
+7.1 Common Response Templates
+
+License/auth success (used by ALL scripts):
+  {"status":"success","type":"auth_response","session":"ok",
+   "user":"premium","license":"valid","activated":true,"##key":"FAKE-AUTH-001"}
+
+License response:
+  {"status":"success","license":"valid","activated":true,
+   "type":"license_response","##key":"FAKE-LIC-001"}
+
+Build response:
+  {"status":"success","type":"build_response","##build":"latest",
+   "build":"v2.1.3","inject":"com.axlebolt.standoff2","enabled":true}
+
+Ping/Pong:
+  {"type":"pong","status":"ok"}
+
+Generic success:
+  {"status":"success","type":"response","result":"ok"}
+
+7.2 Response Type Coverage by Script
+
+fake_c2_server.py (most basic):
+  Handles: login, auth, activate, check, verify, init, connect, handshake
+  Also: key/license/licence/token/hwid fields
+  Also: ##build/build/##current/version fields
+  Also: ping
+  Returns generic success for unknown types
+
+fake_ws_server.py (6 response types):
+  auth, key, build (empty builds[]), check, heartbeat, default
+
+fake_server_tls.py (13 response types - most comprehensive):
+  auth, key, build, check, heartbeat, verify, activate, login,
+  init, connect, handshake, ping, default
+  Includes ##current timestamps, session IDs, version info
+
+comprehensive_fix.py (most advanced response matching):
+  Also includes build object with inject target
+  Matches on cmd, type, action, method, command fields
+  Detects specific field names in message
+
+7.3 Implementation Variants
+
+Socket Type    Scripts                          Approach
+-----------    -------                          --------
+asyncio+SSL    fake_server_tls.py,               Modern async I/O
+               comprehensive_fix.py,
+               runtime_patcher.py,
+               diag_launcher.py
+
+threading+SSL  fake_c2_server.py,               Traditional blocking I/O
+               slauncher.py
+
+plain WS only  fake_ws_server.py                 Most basic, no TLS
+
+================================================================================
+SECTION 8: TLS VERIFICATION BYPASS
+================================================================================
+
+8.1 mbedtls SSL Verification
+
+The binary uses mbedtls (embedded TLS library) for all TLS connections.
+The key configuration function is mbedtls_ssl_conf_authmode() or similar,
+which takes a parameter:
+
+  MBEDTLS_SSL_VERIFY_NONE     = 0  - Skip certificate verification
+  MBEDTLS_SSL_VERIFY_OPTIONAL = 1  - Verify but don't fail if invalid
+  MBEDTLS_SSL_VERIFY_REQUIRED = 2  - Must have valid certificate (default)
+
+The binary's default is VERIFY_REQUIRED (2), which causes SSL handshake
+failures with self-signed certificates:
+  [SSL: TLSV1_ALERT_UNKNOWN_CA]
+
+8.2 Binary Pattern
+
+In the packed binary, the pattern appears contextually as:
+  BA 02 00 00 00     (mov edx, 2) - Set VERIFY_REQUIRED
+  E8 ?? ?? ?? ??     (call mbedtls function)
+
+The patch changes:
+  BA 02 00 00 00     ->  BA 00 00 00 00
+  (mov edx, 2)       ->  (mov edx, 0)
+  VERIFY_REQUIRED    ->  VERIFY_NONE
+
+8.3 Runtime Patching Results
+
+From patcher_output.log:
+  - Process PID: 15544
+  - Module base: 0x140000000
+  - Module size: 0x3254000 (~51.5 MB)
+  - 85 modules loaded total
+  - TOTAL PATCHES: 335 instances of the pattern patched
+  - Listed example addresses: 0x14000acfe, 0x140021346, 0x1400224dd,
+    0x140030495, 0x140030d36, 0x140041a99, 0x14005951f, 0x14005cd75
+
+This means the mbedtls authmode setting is called 335 times throughout
+the packed binary code. This could be:
+  - Repeated function inlining
+  - Multiple SSL contexts being configured
+  - Different components each setting verify mode
+  - A combination of the above
+
+8.4 Result: 335 patches applied SUCCESSFULLY
+
+================================================================================
+SECTION 9: INTEGRITY CHECK ANALYSIS
+================================================================================
+
+9.1 Location and Mechanism
+
+The NERES2 section (VA=0x14b2000, file offset 0x800, size ~31 MB) contains
+an embedded integrity check. The binary computes a CRC32 of the NERES2
+section data at startup and compares it against a stored value.
+
+The CRC32 value (current, as computed) is embedded in the binary data
+in both little-endian (LE) and big-endian (BE) byte orders. Multiple
+occurrences exist - likely in both the code (immediate values) and data
+tables.
+
+9.2 CRC32 Value
+
+From fix_integrity_check.py analysis of the ORIGINAL binary:
+  NERES2 CRC32 (computed): reported as hex value
+  Multiple embedded occurrences found:
+    - PE header
+    - NERES1 section
+    - NERES2 section (multiple)
+    - .rsrc section
+
+9.3 Integrity Check Bypass
+
+Two approaches were developed:
+
+METHOD 1: Update CRC32 values after modification
+  1. Modify the binary as needed
+  2. Recompute CRC32 of NERES2 section
+  3. Search and replace all embedded CRC32 occurrences
+  4. Old CRC becomes new CRC everywhere
+
+METHOD 2: Runtime patching (recommended)
+  - Use the runtime patcher (comprehensive_fix.py)
+  - No modifications to the binary
+  - Hosts redirect + fake C2 + TLS memory patching
+  - Side-steps the integrity check entirely
+
+9.4 CRC32 Patch Method (from fix_integrity_check.py)
+
+  import struct, binascii
+  
+  # Read binary
+  with open('nerestpc.exe', 'rb') as f:
+      d = bytearray(f.read())
+  
+  # Compute CRC of NERES2 section (file offset 0x800, size 0x1d94a00)
+  crc = binascii.crc32(d[0x800:0x800+0x1d94a00]) & 0xFFFFFFFF
+  
+  # Search and update all embedded CRC values
+  old_le = struct.pack('<I', current_crc)  # Old CRC in LE
+  new_le = struct.pack('<I', crc)           # New CRC in LE
+  old_be = struct.pack('>I', current_crc)   # Old CRC in BE
+  new_be = struct.pack('>I', crc)           # New CRC in BE
+  
+  count = 0
+  for old, new in [(old_le, new_le), (old_be, new_be)]:
+      pos = 0
+      while True:
+          idx = d.find(old, pos)
+          if idx == -1: break
+          d[idx:idx+4] = new
+          count += 1
+          pos = idx + 1
+
+================================================================================
+SECTION 10: RUNTIME TEST RESULTS (PATCHER_OUTPUT.LOG)
+================================================================================
+
+The following is the COMPLETE test log from the runtime patcher:
+
+  [14:19:54.375] ============================================================
+  [14:19:54.375] NerestPC Runtime Patcher
+  [14:19:54.375] ============================================================
+  [14:19:54.375] Binary: 31071744 bytes
+  [14:19:54.375] [Step 1] Cleanup...
+  [14:19:54.494] Killed nerestpc.exe (previous instance)
+  [14:19:55.502] [Step 2] Hosts entries...
+  [14:19:55.502] Added 7 domains -> 127.0.0.1
+  [14:19:55.502] [Step 3] Fake C2 server...
+  [14:19:55.508] WSS on :443
+  [14:19:55.508] WS on :8443
+  [14:19:57.006] [Step 4] Launch binary suspended...
+  [14:19:57.018] PID=15544
+  [14:19:57.018] [Step 5] Resume...
+  [14:19:57.018] Unpacking...
+  [14:19:57.018] [Step 6] Patch TLS...
+  [14:20:02.147] Attempt 1...
+  [14:20:02.147] Opening process 15544...
+  [14:20:02.148] Found 85 modules
+  [14:20:02.148] Scanning nerestpc.exe @ 0x140000000 size=0x3254000
+  [14:20:02.149] Patched TLS @ 0x14000acfe
+  [14:20:02.149] Patched TLS @ 0x140021346
+  [14:20:02.149] Patched TLS @ 0x1400224dd
+  [14:20:02.149] Patched TLS @ 0x140030495
+  [14:20:02.149] Patched TLS @ 0x140030d36
+  [14:20:02.149] Patched TLS @ 0x140041a99
+  [14:20:02.149] Patched TLS @ 0x14005951f
+  [14:20:02.149] Patched TLS @ 0x14005cd75
+  [14:20:02.265] Total TLS patches: 335
+  [14:20:02.265] SUCCESS: 335 patches
+  [14:20:02.265] TLS patched!
+  [14:20:02.265] [Step 7] Monitor 60s...
+  [14:20:12.268] Wait... 50s
+  [14:20:22.269] Wait... 40s
+  [14:20:32.271] Wait... 30s
+  [14:20:42.273] Wait... 20s
+  [14:20:52.275] Wait... 10s
+  [14:21:02.276] Wait... 0s
+  [14:21:12.278] Wait... -10s
+  [14:21:22.280] Wait... -20s
+  [14:21:32.282] Wait... -30s
+  [14:21:42.284] Wait... -40s
+  [14:21:52.286] Wait... -50s
+  [14:22:02.288] Wait... -60s
+  [14:22:02.288] No connection
+  [14:22:02.534] Still running PID=15544
+  [14:22:02.534] [Step 8] Cleanup...
+  [14:22:02.537] Removed hosts entries
+  [14:22:02.663] Killed nerestpc.exe (cleanup)
+
+  SUMMARY:
+    PID: 15544
+    TLS patches: YES (335)
+    Connected: False
+    Messages: 0
+    Log: D:\AI2\c2_captured.log
+
+KEY FINDING: Despite 335 TLS patches being applied SUCCESSFULLY, the
+binary made ZERO WebSocket connections to the fake C2 server during
+the 60+ second monitoring window. The process was still running (didn't
+crash) but didn't phone home.
+
+================================================================================
+SECTION 11: FAILURE ANALYSIS
+================================================================================
+
+11.1 PE Binary Patching - ACCESS_VIOLATION (0xC0000005)
+
+Root Cause:
+  The .rsrc section VA (0x3247000 = 52,754,944) + VSize (0xcb73 = 52,083)
+  = 52,807,027 bytes, but the file is only 52,772,864 bytes.
+  The PE loader reads 34,163 bytes past end of file → ACCESS_VIOLATION.
+
+Additional issues with memory-layout dumps:
+  1. Raw data may not be aligned to FileAlignment (0x200)
+  2. Section data may have gaps or overlaps when VA->RawOffset mapped
+  3. Relocation table may be missing or incomplete
+  4. Import table may reference addresses from the unpacker context
+
+Workaround needed:
+  - Truncate .rsrc or adjust SizeOfImage
+  - Rebuild PE properly using pefile or manual reconstruction
+  - Alternatively: only binary-patch the URLs + TLS pattern without
+    fixing section headers, and use a PE loader that accepts the dump
+    format (like loading as a raw binary via debugger)
+
+11.2 Runtime Patching - Binary Never Connects
+
+Despite 335 TLS verification patches being applied successfully,
+the binary made ZERO connections to the fake server. Process stayed
+alive (monitored for 120+ seconds) but no WebSocket activity.
+
+POSSIBLE CAUSES (ordered by likelihood):
+
+1. INTEGRITY CHECK TRIGGERED (HIGH)
+   - Changing hosts file modifies environment
+   - Binary may compute CRC of NERES2 at startup
+   - If hosts redirect is detected as "tampering", binary may abort C2
+   - Binary may check for specific process list
+   - Binary may check registry keys
+
+2. TIMING / SEQUENCE ISSUE (MEDIUM)
+   - TLS patches applied at 5 seconds, but C2 may start later
+   - Binary may need longer than 60s to initialize
+   - Binary may be waiting for something else (GUI, DLC download)
+   - Binary may download BlueStacks first (seen in strings)
+
+3. ADDITIONAL ANTI-ANALYSIS (MEDIUM)
+   - Binary detects debugger/sandbox
+   - Binary detects Wireshark/network monitoring
+   - Binary checks for analysis tools (Process Explorer, etc.)
+   - Binary uses timing checks (rdtsc) to detect emulation
+
+4. DIFFERENT PROTOCOL (MEDIUM)
+   - Binary may use raw TCP (not WS) for initial connection
+   - Binary may use a different port not monitored
+   - Binary may connect to a different server IP (hardcoded IP?)
+   - Binary may use HTTP/HTTPS first, then upgrade to WS
+
+5. TLS PATCH INCOMPLETE (LOW-MEDIUM)
+   - 335 patches applied, but maybe the code path is not hit
+   - The pattern BA 02 00 00 00 may appear in non-TLS contexts
+   - Some occurrences may be data, not code (false positives)
+   - Runtime patch after unpack may miss some code paths
+
+6. BLUESTACKS DEPENDENCY (LOW)
+   - Binary may need BlueStacks running first
+   - Binary may inject into com.axlebolt.standoff2 on BlueStacks
+   - Without the Android emulator, the injector may not complete init
+   - Binary may wait for a window/process from BlueStacks
+
+7. DNS RESOLUTION ISSUE (LOW)
+   - Hosts file may not work for all domains
+   - Binary may use direct IP connection (Cloudflare IPs)
+   - Binary may use DNS-over-HTTPS (DoH) to bypass hosts
+
+================================================================================
+SECTION 12: REMAINING UNKNOWNS & INVESTIGATION LEADS
+================================================================================
+
+12.1 What We Still Don't Know
+
+1. EXACT C2 MESSAGE FORMAT: We know the JSON fields and command types,
+   but we don't know the EXACT format the client sends to the server.
+   We've never captured a real request.
+
+2. LICENSE KEY FORMAT: We don't know what a real license key looks like
+   (length, character set, checksum pattern).
+
+3. HWID GENERATION: We know "hwid" is sent, but not what algorithm
+   generates it (MAC-based? VolumeID? Random?).
+
+4. INITIAL CONNECTION TRIGGER: What makes the binary START talking to C2?
+   Is it immediate, or does it wait for something (GUI interaction,
+   BlueStacks detection, timer)?
+
+5. FULL PROTOCOL SEQUENCE: What is the exact order of messages?
+   (handshake -> init -> auth -> check -> build -> ...?)
+
+6. BLUESTACKS INTEGRATION: Does the injector need BlueStacks running?
+   Does it inject into Standoff 2 immediately or wait for the game?
+
+7. ENCRYPTION/OBFUSCATION: Beyond TLS, is there additional encryption
+   layer on the WebSocket payload? (e.g., XOR with static key)
+
+8. FALLBACK BEHAVIOR: What happens when the binary can't reach C2?
+   Does it retry? How many times? On which ports?
+
+9. CERTIFICATE PINNING: Does the binary use certificate pinning in
+   addition to standard TLS verification? (Would explain no-connection)
+
+10. DOWNLOAD URLs: What does the binary download from BlueStacks
+    installer URL? Does it download additional components?
+
+12.2 Next Steps / Investigation Leads
+
+PHASE 1 - Environment Setup (Recommended Priority)
+  [ ] Run Process Monitor (procmon) during binary execution to see:
+      - File system access (registry, config files, temp files)
+      - Process creation (child processes)
+      - Registry reads/writes
+      - All network activity (even blocked by hosts)
+  [ ] Run API Monitor to see:
+      - Winsock calls (socket, connect, send, recv)
+      - TLS/SSL function calls (mbedtls, schannel, openssl)
+      - Memory allocation patterns
+  [ ] Run Wireshark/Tcpdump WITHOUT hosts redirect to see:
+      - Real C2 connection attempts
+      - DNS queries (what domains actually contacted)
+      - TLS handshake details (SNI, cipher suites)
+      - Any non-TLS network activity
+
+PHASE 2 - Debugging
+  [ ] Use x64dbg to attach to the running process after unpack
+  [ ] Set breakpoints on mbedtls functions
+  [ ] Trace the actual code path after unpacking completes
+  [ ] Check for secondary CRC/integrity checks in other sections
+  [ ] Look for anti-debug techniques (IsDebuggerPresent, NtGlobalFlag,
+      timing checks, PEB flags)
+
+PHASE 3 - Protocol Reverse Engineering
+  [ ] Set up complete infrastructure WITHOUT hosts redirect
+  [ ] Use Wireshark to capture real C2 traffic
+  [ ] Man-in-the-middle with self-signed cert + TLS patch
+  [ ] Analyze captured JSON messages to understand exact format
+  [ ] Replay/modify messages to test boundary conditions
+
+PHASE 4 - Advanced Bypass Approaches
+  [ ] Write a DLL injector that patches mbedtls functions at the
+      API level (not pattern matching) by hooking mbedtls_ssl_conf_authmode
+  [ ] Use Detours/mhook to intercept Winsock connect() and redirect
+      without relying on hosts file
+  [ ] NOP out the integrity check routine in the binary
+  [ ] Create a minimal PE from the unpacked dump using proper section
+      alignment and fresh headers
+  [ ] Patch out the CRC integrity check in code (not just CRC values)
+  [ ] Create a Linux-based fake C2 server with proper timeout handling
+
+================================================================================
+SECTION 13: APPENDIX - KEY SNIPPETS
+================================================================================
+
+13.1 TLS Patch Pattern (from all runtime scripts)
+
+  pat = bytes([0xBA, 0x02, 0x00, 0x00, 0x00])  # mov edx, 2
+  rep = bytes([0xBA, 0x00, 0x00, 0x00, 0x00])  # mov edx, 0
+  
+  # Search in 1MB chunks
+  for off in range(0, module_size, 1048576):
+      chunk_size = min(1048576, module_size - off)
+      buf = ReadProcessMemory(process, base + off, chunk_size)
+      pos = 0
+      while True:
+          idx = buf.find(pat, pos)
+          if idx == -1: break
+          addr = base + off + idx
+          WriteProcessMemory(process, addr, rep, 5)
+          pos = idx + 1
+
+13.2 WebSocket Accept Key Computation
+
+  def compute_accept(key):
+      return base64.b64encode(
+          hashlib.sha1(key.strip().encode() + WS_GUID).digest()
+      ).decode()
+  
+  # WS_GUID should be:
+  #   258EAFA5-E914-47DA-95CA-5AB5DC11B85C  (RFC 6455 standard)
+  # NOT:
+  #   258EAFA5-E914-47DA-95CA-5AB1E63D67  (typo - broken accept)
+
+13.3 Process Launch (Suspended)
+
+  si = STARTUPINFOW(); si.cb = ctypes.sizeof(STARTUPINFOW)
+  pi = PROCESS_INFORMATION()
+  cmd = ctypes.create_unicode_buffer(binary_path)
+  
+  kernel32.CreateProcessW(
+      None, cmd, None, None, False,
+      CREATE_SUSPENDED, None, None,
+      ctypes.byref(si), ctypes.byref(pi)
+  )
+  pid = pi.dwProcessId
+  kernel32.ResumeThread(pi.hThread)
+
+13.4 Memory Reading (1MB Chunks)
+
+  CHUNK = 1024 * 1024  # 1MB
+  for off in range(0, sz, CHUNK):
+      rs = min(CHUNK, sz - off)
+      b = ctypes.create_string_buffer(rs)
+      br = ctypes.c_size_t(0)
+      if kernel32.ReadProcessMemory(
+          h, ctypes.c_void_p(ba+off), b, rs, ctypes.byref(br)
+      ):
+          data = b.raw[:br.value]
+          # Search for pattern in this chunk
+
+13.5 Hosts File Format
+
+  # NERESTPC_PATCH_BEGIN
+  127.0.0.1 pc.nerest.cc
+  ::1 pc.nerest.cc
+  127.0.0.1 ru-bypass.pc.nerest.cc
+  ::1 ru-bypass.pc.nerest.cc
+  127.0.0.1 loader.nerestpc.com
+  ::1 loader.nerestpc.com
+  127.0.0.1 ru.loader.nerestpc.com
+  ::1 ru.loader.nerestpc.com
+  127.0.0.1 nere.st
+  ::1 nere.st
+  127.0.0.1 nerest.cc
+  ::1 nerest.cc
+  127.0.0.1 nerestpc.com
+  ::1 nerestpc.com
+  127.0.0.1 api.nerest.cc
+  ::1 api.nerest.cc
+  127.0.0.1 auth.nerest.cc
+  ::1 auth.nerest.cc
+  127.0.0.1 license.nerest.cc
+  ::1 license.nerest.cc
+  # NERESTPC_PATCH_END
+
+13.6 Secondary Findings (from info.txt)
+
+  - Documentation URL patched: https://nerest.cc/p/nougat-guide
+    -> https://localhost/p/nougat-guide
+  - BlueStacks download: BlueStacksMicroInstaller_5.21.661.1002_native.exe
+    (confirms Android emulator dependency)
+  - "debug.drm.info" found in strings (relic DRM logging?)
+  - PEM certificates found embedded via find_certs.py
+  - ##Background and ##Foreground found at 0x1da66e-0x1da67b (UI theme)
+
+================================================================================
+END OF COMPILATION
+================================================================================
